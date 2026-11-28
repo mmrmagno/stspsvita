@@ -251,6 +251,18 @@ def next_pot(n: int) -> int:
     return p
 
 
+def normalize_atlas_formats(dst_root: Path) -> list[Path]:
+    """A .dds page is an RGBA8888 pixmap; any other atlas format makes libGDX convert the DXT bytes and throw."""
+    changed = []
+    for atlas in sorted(dst_root.rglob("*.atlas")):
+        lines = atlas.read_text().splitlines()
+        fixed = ["format: RGBA8888" if l.startswith("format:") else l for l in lines]
+        if fixed != lines:
+            atlas.write_text("\n".join(fixed) + "\n")
+            changed.append(atlas)
+    return changed
+
+
 def pad_npot_atlas_pages(dst_root: Path, jobs: int) -> list[Path]:
     """Pad every non-power-of-two .atlas page to POT dimensions.
 
@@ -408,6 +420,7 @@ def main() -> int:
 
     if not shutil.which("magick"):
         sys.exit("error: NPOT atlas-page padding needs ImageMagick on PATH")
+    normalize_atlas_formats(dst_root)
     padded = pad_npot_atlas_pages(dst_root, args.jobs)
 
     dds_encoded = dds_half = dds_quarter = dds_skipped = dds_failed = 0
