@@ -11,12 +11,14 @@
 #include <string.h>
 #include <stdint.h>
 #include <pthread.h>
+#include <unistd.h>
 
 static ALCdevice *g_device;
 static ALCcontext *g_context;
 static int g_ready;
 
 static void stsv_start_worker(void);
+static void stsv_start_music_worker(void);
 
 #ifdef STSV_BENCH
 extern int64_t stsv_wall_us(void);
@@ -65,6 +67,7 @@ void stsv_audio_init(void) {
     }
     alGenSources(STSV_SOURCE_POOL, g_sources);
     stsv_start_worker();
+    stsv_start_music_worker();
     /* Keep every AL gain within [0, 1]: this mixer wraps instead of clamping. */
     alListenerf(AL_GAIN, 1.0f);
     g_ready = 1;
@@ -529,7 +532,8 @@ void stsv_sound_resume(int source) {
 #define STSV_MUSIC_BUFFERS 4
 #define STSV_MUSIC_CHUNK   (16 * 1024)
 
-typedef struct {
+typedef struct stsv_music {
+    struct stsv_music *next;
     OggVorbis_File vf;
     char *ogg;              /* optional owned stream for the legacy memory opener */
     stsv_ogg_mem mem;
@@ -545,6 +549,13 @@ typedef struct {
     int64_t buffered_us;
 #endif
 } stsv_music;
+
+/* The music thread never touches Java, so a GC or a room load can't stall it. */
+static pthread_mutex_t g_music_lock = PTHREAD_MUTEX_INITIALIZER;
+static stsv_music *g_music_list;
+static int g_music_thread;
+
+#define STSV_MUSIC_PUMP_US 25000
 
 #ifdef STSV_BENCH
 static void stsv_bench_note_size(stsv_music *m, ALuint buf, ALint size) {
@@ -585,6 +596,7 @@ static void stsv_bench_pump_end(stsv_music *m, int64_t now) {
 
 int64_t stsv_bench_audio_stat(int32_t which) {
     int64_t v = 0;
+    pthread_mutex_lock(&g_music_lock);
     switch (which) {
         case 0: v = g_bench_ogg_us; g_bench_ogg_us = 0; break;
         case 1: v = g_bench_gap_us; break;
@@ -595,6 +607,7 @@ int64_t stsv_bench_audio_stat(int32_t which) {
         case 6: g_bench_gap_us = g_bench_gap_buf_us = 0; g_bench_starves = g_bench_stops = g_bench_pumps = 0; break;
         default: break;
     }
+    pthread_mutex_unlock(&g_music_lock);
     return v;
 }
 #endif
@@ -635,6 +648,10 @@ static int64_t stsv_music_finish_open(stsv_music *m) {
         m->sizes[i] = (ALint) got;
 #endif
     }
+    pthread_mutex_lock(&g_music_lock);
+    m->next = g_music_list;
+    g_music_list = m;
+    pthread_mutex_unlock(&g_music_lock);
     return (int64_t) (intptr_t) m;
 }
 
@@ -675,12 +692,9 @@ int64_t stsv_music_open_path(const void *path_utf8, int len) {
     return h;
 }
 
-void stsv_music_update(int64_t handle) {
-    if (!g_ready || handle == 0) return;
-    stsv_music *m = (stsv_music *) (intptr_t) handle;
-    STSV_BENCH_T0;
+static void stsv_music_pump(stsv_music *m) {
 #ifdef STSV_BENCH
-    stsv_bench_pump_start(m, bench_t0);
+    stsv_bench_pump_start(m, stsv_wall_us());
 #endif
     ALint processed = 0;
     alGetSourcei(m->source, AL_BUFFERS_PROCESSED, &processed);
@@ -721,29 +735,67 @@ void stsv_music_update(int64_t handle) {
 #ifdef STSV_BENCH
     stsv_bench_pump_end(m, stsv_wall_us());
 #endif
+}
+
+static void *stsv_music_worker(void *arg) {
+    (void) arg;
+    for (;;) {
+        pthread_mutex_lock(&g_music_lock);
+        for (stsv_music *m = g_music_list; m; m = m->next) {
+            stsv_music_pump(m);
+        }
+        pthread_mutex_unlock(&g_music_lock);
+        usleep(STSV_MUSIC_PUMP_US);
+    }
+    return NULL;
+}
+
+static void stsv_start_music_worker(void) {
+    pthread_t thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 128 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    g_music_thread = pthread_create(&thread, &attr, stsv_music_worker, NULL) == 0;
+    pthread_attr_destroy(&attr);
+    if (!g_music_thread) {
+        fprintf(stderr, "[audio] music thread failed, pumping per frame\n");
+    }
+}
+
+void stsv_music_update(int64_t handle) {
+    if (!g_ready || handle == 0 || g_music_thread) return;
+    STSV_BENCH_T0;
+    stsv_music_pump((stsv_music *) (intptr_t) handle);
     STSV_BENCH_OGG;
 }
 
 void stsv_music_play(int64_t handle) {
     if (!g_ready || handle == 0) return;
     stsv_music *m = (stsv_music *) (intptr_t) handle;
+    pthread_mutex_lock(&g_music_lock);
     m->playing = 1;
     alSourcePlay(m->source);
+    pthread_mutex_unlock(&g_music_lock);
 }
 
 void stsv_music_pause(int64_t handle) {
     if (!g_ready || handle == 0) return;
     stsv_music *m = (stsv_music *) (intptr_t) handle;
+    pthread_mutex_lock(&g_music_lock);
     m->playing = 0;
     alSourcePause(m->source);
+    pthread_mutex_unlock(&g_music_lock);
 }
 
 void stsv_music_stop(int64_t handle) {
     if (!g_ready || handle == 0) return;
     stsv_music *m = (stsv_music *) (intptr_t) handle;
+    pthread_mutex_lock(&g_music_lock);
     m->playing = 0;
     alSourceStop(m->source);
     ov_pcm_seek(&m->vf, 0);
+    pthread_mutex_unlock(&g_music_lock);
 }
 
 int stsv_music_is_playing(int64_t handle) {
@@ -762,12 +814,22 @@ void stsv_music_set_volume(int64_t handle, float volume) {
 
 void stsv_music_set_looping(int64_t handle, int loop) {
     if (!g_ready || handle == 0) return;
+    pthread_mutex_lock(&g_music_lock);
     ((stsv_music *) (intptr_t) handle)->looping = loop;
+    pthread_mutex_unlock(&g_music_lock);
 }
 
 void stsv_music_free(int64_t handle) {
     if (!g_ready || handle == 0) return;
     stsv_music *m = (stsv_music *) (intptr_t) handle;
+    pthread_mutex_lock(&g_music_lock);
+    for (stsv_music **link = &g_music_list; *link; link = &(*link)->next) {
+        if (*link == m) {
+            *link = m->next;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_music_lock);
     alSourceStop(m->source);
     alDeleteSources(1, &m->source);
     alDeleteBuffers(STSV_MUSIC_BUFFERS, m->buffers);
