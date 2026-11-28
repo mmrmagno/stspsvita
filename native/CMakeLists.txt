@@ -105,4 +105,20 @@ target_link_libraries(${PROJECT_NAME}
   pthread m
 )
 
+execute_process(COMMAND ${CMAKE_LINKER} --verbose OUTPUT_VARIABLE LD_DEFAULT_SCRIPT)
+set(LD_RULE "==================================================")
+string(FIND "${LD_DEFAULT_SCRIPT}" "${LD_RULE}" LD_FIRST)
+string(FIND "${LD_DEFAULT_SCRIPT}" "${LD_RULE}" LD_LAST REVERSE)
+math(EXPR LD_START "${LD_FIRST} + 51")
+math(EXPR LD_LEN "${LD_LAST} - ${LD_START}")
+string(SUBSTRING "${LD_DEFAULT_SCRIPT}" ${LD_START} ${LD_LEN} LD_DEFAULT_SCRIPT)
+string(FIND "${LD_DEFAULT_SCRIPT}" ". = ALIGN(0x10000);" LD_DATA_ALIGN)
+if(LD_DATA_ALIGN EQUAL -1)
+  message(FATAL_ERROR "linker script: data segment ALIGN(0x10000) not found")
+endif()
+# vita-elf-create needs about 4 KB free at the end of the text segment.
+string(REPLACE ". = ALIGN(0x10000);" ". = ALIGN(. + 0x1000, 0x10000);" LD_DEFAULT_SCRIPT "${LD_DEFAULT_SCRIPT}")
+file(WRITE "${CMAKE_BINARY_DIR}/stsvita.ld" "${LD_DEFAULT_SCRIPT}")
+target_link_options(${PROJECT_NAME} PRIVATE "SHELL:-Wl,-T,${CMAKE_BINARY_DIR}/stsvita.ld")
+
 vita_create_self(eboot.bin ${PROJECT_NAME} UNSAFE)
