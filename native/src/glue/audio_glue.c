@@ -532,8 +532,13 @@ void stsv_sound_resume(int source) {
 #define STSV_MUSIC_BUFFERS 4
 #define STSV_MUSIC_CHUNK   (16 * 1024)
 
+enum { STSV_MUSIC_OPENING, STSV_MUSIC_LOADING, STSV_MUSIC_READY, STSV_MUSIC_FAILED };
+
 typedef struct stsv_music {
     struct stsv_music *next;
+    char *path;
+    int state;
+    int freed;
     OggVorbis_File vf;
     char *ogg;              /* optional owned stream for the legacy memory opener */
     stsv_ogg_mem mem;
@@ -557,6 +562,9 @@ static int g_music_thread;
 
 #define STSV_MUSIC_PUMP_US 25000
 
+static int stsv_load_int(const int *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static void stsv_store_int(int *p, int v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+
 #ifdef STSV_BENCH
 static void stsv_bench_note_size(stsv_music *m, ALuint buf, ALint size) {
     for (int i = 0; i < STSV_MUSIC_BUFFERS; i++) {
@@ -565,7 +573,7 @@ static void stsv_bench_note_size(stsv_music *m, ALuint buf, ALint size) {
 }
 
 static void stsv_bench_pump_start(stsv_music *m, int64_t now) {
-    if (!m->playing) {
+    if (!__atomic_load_n(&m->playing, __ATOMIC_ACQUIRE)) {
         m->last_pump_us = 0;
         return;
     }
@@ -591,7 +599,7 @@ static void stsv_bench_pump_end(stsv_music *m, int64_t now) {
     if (queued == 0 || bytes < 0) bytes = 0;
     int64_t per_s = (int64_t) m->rate * (m->format == AL_FORMAT_STEREO16 ? 4 : 2);
     m->buffered_us = per_s > 0 ? bytes * 1000000 / per_s : 0;
-    m->last_pump_us = m->playing ? now : 0;
+    m->last_pump_us = __atomic_load_n(&m->playing, __ATOMIC_ACQUIRE) ? now : 0;
 }
 
 int64_t stsv_bench_audio_stat(int32_t which) {
@@ -626,18 +634,29 @@ static long stsv_music_fill(stsv_music *m, char *buf) {
     return total;
 }
 
-static int64_t stsv_music_finish_open(stsv_music *m) {
-    vorbis_info *vi = ov_info(&m->vf, -1);
-    if (vi == NULL) {
-        ov_clear(&m->vf);
-        free(m->ogg);
-        free(m);
-        return 0;
-    }
-    m->format = (vi->channels == 1) ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16;
-    m->rate = (ALsizei) vi->rate;
+static stsv_music *stsv_music_new(void) {
+    stsv_music *m = (stsv_music *) calloc(1, sizeof(stsv_music));
+    if (m == NULL) return NULL;
     alGenSources(1, &m->source);
     alGenBuffers(STSV_MUSIC_BUFFERS, m->buffers);
+    return m;
+}
+
+static void stsv_music_destroy(stsv_music *m, int opened) {
+    alSourceStop(m->source);
+    alDeleteSources(1, &m->source);
+    alDeleteBuffers(STSV_MUSIC_BUFFERS, m->buffers);
+    if (opened) ov_clear(&m->vf);
+    free(m->ogg);
+    free(m->path);
+    free(m);
+}
+
+static int stsv_music_setup(stsv_music *m) {
+    vorbis_info *vi = ov_info(&m->vf, -1);
+    if (vi == NULL) return 0;
+    m->format = (vi->channels == 1) ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16;
+    m->rate = (ALsizei) vi->rate;
     char chunk[STSV_MUSIC_CHUNK];
     for (int i = 0; i < STSV_MUSIC_BUFFERS; i++) {
         long got = stsv_music_fill(m, chunk);
@@ -648,7 +667,12 @@ static int64_t stsv_music_finish_open(stsv_music *m) {
         m->sizes[i] = (ALint) got;
 #endif
     }
+    return 1;
+}
+
+static int64_t stsv_music_link(stsv_music *m, int state) {
     pthread_mutex_lock(&g_music_lock);
+    stsv_store_int(&m->state, state);
     m->next = g_music_list;
     g_music_list = m;
     pthread_mutex_unlock(&g_music_lock);
@@ -657,39 +681,65 @@ static int64_t stsv_music_finish_open(stsv_music *m) {
 
 int64_t stsv_music_open(const void *data, int len) {
     if (!g_ready || data == NULL || len <= 0) return 0;
-    stsv_music *m = (stsv_music *) calloc(1, sizeof(stsv_music));
+    stsv_music *m = stsv_music_new();
     if (m == NULL) return 0;
     m->ogg = (char *) malloc((size_t) len);
-    if (m->ogg == NULL) { free(m); return 0; }
+    if (m->ogg == NULL) { stsv_music_destroy(m, 0); return 0; }
     memcpy(m->ogg, data, (size_t) len);
     m->mem.data = m->ogg; m->mem.size = (size_t) len; m->mem.pos = 0;
     ov_callbacks cbs = { stsv_ogg_read, stsv_ogg_seek, NULL, stsv_ogg_tell };
     if (ov_open_callbacks(&m->mem, &m->vf, NULL, 0, cbs) != 0) {
-        free(m->ogg); free(m);
+        stsv_music_destroy(m, 0);
         return 0;
     }
-    return stsv_music_finish_open(m);
+    if (!stsv_music_setup(m)) {
+        stsv_music_destroy(m, 1);
+        return 0;
+    }
+    return stsv_music_link(m, STSV_MUSIC_READY);
 }
 
+/* Returns before the file is open; play/pause/stop until then only record the intent. */
 int64_t stsv_music_open_path(const void *path_utf8, int len) {
     if (!g_ready || path_utf8 == NULL || len <= 0) return 0;
-    char *path = (char *) malloc((size_t) len + 1u);
-    if (path == NULL) return 0;
-    memcpy(path, path_utf8, (size_t) len);
-    path[len] = '\0';
-
-    stsv_music *m = (stsv_music *) calloc(1, sizeof(stsv_music));
-    if (m == NULL) { free(path); return 0; }
+    stsv_music *m = stsv_music_new();
+    if (m == NULL) return 0;
+    m->path = (char *) malloc((size_t) len + 1u);
+    if (m->path == NULL) { stsv_music_destroy(m, 0); return 0; }
+    memcpy(m->path, path_utf8, (size_t) len);
+    m->path[len] = '\0';
+    if (g_music_thread) {
+        return stsv_music_link(m, STSV_MUSIC_OPENING);
+    }
     STSV_BENCH_T0;
-    int opened = ov_fopen(path, &m->vf);
-    free(path);
-    if (opened != 0) {
-        free(m);
+    if (ov_fopen(m->path, &m->vf) != 0) {
+        stsv_music_destroy(m, 0);
         return 0;
     }
-    int64_t h = stsv_music_finish_open(m);
+    if (!stsv_music_setup(m)) {
+        stsv_music_destroy(m, 1);
+        return 0;
+    }
     STSV_BENCH_OGG;
-    return h;
+    return stsv_music_link(m, STSV_MUSIC_READY);
+}
+
+static void stsv_music_load(stsv_music *m) {
+    int opened = ov_fopen(m->path, &m->vf) == 0;
+    int ok = opened && stsv_music_setup(m);
+    if (!ok) {
+        fprintf(stderr, "[audio] music open FAILED %s\n", m->path);
+    }
+    pthread_mutex_lock(&g_music_lock);
+    int freed = m->freed;
+    if (!freed) {
+        if (ok && stsv_load_int(&m->playing)) alSourcePlay(m->source);
+        if (!ok) stsv_store_int(&m->playing, 0);
+        stsv_store_int(&m->state, ok ? STSV_MUSIC_READY : STSV_MUSIC_FAILED);
+        if (!ok && opened) ov_clear(&m->vf);
+    }
+    pthread_mutex_unlock(&g_music_lock);
+    if (freed) stsv_music_destroy(m, opened);
 }
 
 static void stsv_music_pump(stsv_music *m) {
@@ -719,7 +769,7 @@ static void stsv_music_pump(stsv_music *m) {
         }
     }
     /* recover if the source starved but the app still wants it playing */
-    if (m->playing) {
+    if (stsv_load_int(&m->playing)) {
         ALint state = 0, queued = 0;
         alGetSourcei(m->source, AL_SOURCE_STATE, &state);
         alGetSourcei(m->source, AL_BUFFERS_QUEUED, &queued);
@@ -729,7 +779,7 @@ static void stsv_music_pump(stsv_music *m) {
 #endif
             alSourcePlay(m->source);
         } else if (queued == 0) {
-            m->playing = 0; /* stream finished, non-looping */
+            stsv_store_int(&m->playing, 0); /* stream finished, non-looping */
         }
     }
 #ifdef STSV_BENCH
@@ -740,12 +790,23 @@ static void stsv_music_pump(stsv_music *m) {
 static void *stsv_music_worker(void *arg) {
     (void) arg;
     for (;;) {
+        stsv_music *job = NULL;
         pthread_mutex_lock(&g_music_lock);
         for (stsv_music *m = g_music_list; m; m = m->next) {
-            stsv_music_pump(m);
+            int state = stsv_load_int(&m->state);
+            if (state == STSV_MUSIC_READY) {
+                stsv_music_pump(m);
+            } else if (state == STSV_MUSIC_OPENING && job == NULL) {
+                job = m;
+            }
         }
+        if (job) stsv_store_int(&job->state, STSV_MUSIC_LOADING);
         pthread_mutex_unlock(&g_music_lock);
-        usleep(STSV_MUSIC_PUMP_US);
+        if (job) {
+            stsv_music_load(job);
+        } else {
+            usleep(STSV_MUSIC_PUMP_US);
+        }
     }
     return NULL;
 }
@@ -774,8 +835,8 @@ void stsv_music_play(int64_t handle) {
     if (!g_ready || handle == 0) return;
     stsv_music *m = (stsv_music *) (intptr_t) handle;
     pthread_mutex_lock(&g_music_lock);
-    m->playing = 1;
-    alSourcePlay(m->source);
+    stsv_store_int(&m->playing, 1);
+    if (stsv_load_int(&m->state) == STSV_MUSIC_READY) alSourcePlay(m->source);
     pthread_mutex_unlock(&g_music_lock);
 }
 
@@ -783,8 +844,8 @@ void stsv_music_pause(int64_t handle) {
     if (!g_ready || handle == 0) return;
     stsv_music *m = (stsv_music *) (intptr_t) handle;
     pthread_mutex_lock(&g_music_lock);
-    m->playing = 0;
-    alSourcePause(m->source);
+    stsv_store_int(&m->playing, 0);
+    if (stsv_load_int(&m->state) == STSV_MUSIC_READY) alSourcePause(m->source);
     pthread_mutex_unlock(&g_music_lock);
 }
 
@@ -792,15 +853,19 @@ void stsv_music_stop(int64_t handle) {
     if (!g_ready || handle == 0) return;
     stsv_music *m = (stsv_music *) (intptr_t) handle;
     pthread_mutex_lock(&g_music_lock);
-    m->playing = 0;
-    alSourceStop(m->source);
-    ov_pcm_seek(&m->vf, 0);
+    stsv_store_int(&m->playing, 0);
+    if (stsv_load_int(&m->state) == STSV_MUSIC_READY) {
+        alSourceStop(m->source);
+        ov_pcm_seek(&m->vf, 0);
+    }
     pthread_mutex_unlock(&g_music_lock);
 }
 
 int stsv_music_is_playing(int64_t handle) {
     if (!g_ready || handle == 0) return 0;
     stsv_music *m = (stsv_music *) (intptr_t) handle;
+    int ms = stsv_load_int(&m->state);
+    if (ms != STSV_MUSIC_READY) return ms != STSV_MUSIC_FAILED && stsv_load_int(&m->playing);
     ALint state = 0;
     alGetSourcei(m->source, AL_SOURCE_STATE, &state);
     return state == AL_PLAYING ? 1 : 0;
@@ -829,11 +894,8 @@ void stsv_music_free(int64_t handle) {
             break;
         }
     }
+    int state = stsv_load_int(&m->state);
+    if (state == STSV_MUSIC_LOADING) m->freed = 1;
     pthread_mutex_unlock(&g_music_lock);
-    alSourceStop(m->source);
-    alDeleteSources(1, &m->source);
-    alDeleteBuffers(STSV_MUSIC_BUFFERS, m->buffers);
-    ov_clear(&m->vf);
-    free(m->ogg);
-    free(m);
+    if (state != STSV_MUSIC_LOADING) stsv_music_destroy(m, state == STSV_MUSIC_READY);
 }
