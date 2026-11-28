@@ -1,5 +1,6 @@
 package com.megacrit.cardcrawl.helpers;
 
+import com.stsvita.backend.VitaFileHandle;
 import com.stsvita.gen.BuildFlags;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -35,6 +36,9 @@ public final class AsyncSaver {
         }
         // Freeze diagnostic: saves run synchronously under
         // cooperative fibers, so a slow flush stalls the frame loop.
+        if (BuildFlags.BENCH) {
+            VitaFileHandle.noteWrite((System.nanoTime() - t0) / 1000L);
+        }
         long ms = (System.nanoTime() - t0) / 1000000L;
         System.out.println("[save] write " + filepath + " " + data.length()
                 + " chars in " + ms + "ms");

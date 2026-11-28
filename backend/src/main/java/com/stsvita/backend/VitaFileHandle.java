@@ -56,6 +56,21 @@ public class VitaFileHandle extends FileHandle {
     private static final java.util.LinkedHashMap<String, byte[]> imageCache =
             new java.util.LinkedHashMap<String, byte[]>(64, 0.75f, true);
 
+    private static long writeUs;
+    private static int writeCount;
+
+    public static void noteWrite(long us) {
+        writeUs += us;
+        writeCount++;
+    }
+
+    public static long drainWriteStats() {
+        long packed = (writeUs / 1000L) * 1000L + Math.min(writeCount, 999);
+        writeUs = 0;
+        writeCount = 0;
+        return packed;
+    }
+
     public static long drainIoStats() {
         long packed = (ioUs / 1000L) * 1000L + Math.min(ioCount, 999);
         ioUs = 0;

@@ -65,6 +65,11 @@ public final class VitaNatives {
     @Import(name = "stsv_bench_gc_stat")
     public static native long benchGcStat(int which);
 
+    /** Index 0 game-thread OGG us (resets), 1 longest music pump gap us, 2 buffered us at it,
+     * 3 starves, 4 source stops, 5 pumps, 6 resets 1 to 5. */
+    @Import(name = "stsv_bench_audio_stat")
+    public static native long benchAudioStat(int which);
+
     @Import(name = "stsv_bench_capture")
     public static native void benchCapture(int id);
 
