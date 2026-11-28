@@ -24,9 +24,17 @@ public final class AsyncSaver {
             filepath = "bench/" + filepath;
         }
         long t0 = System.nanoTime();
-        java.io.File parent = new java.io.File(filepath).getParentFile();
+        java.io.File file = new java.io.File(filepath);
+        java.io.File parent = file.getParentFile();
         if (parent != null) {
             parent.mkdirs();
+        }
+        if (file.exists()) {
+            java.io.File backup = new java.io.File(filepath + ".backUp");
+            backup.delete();
+            if (!file.renameTo(backup)) {
+                System.out.println("ERROR AsyncSaver> failed to back up " + filepath);
+            }
         }
         try (Writer w = new OutputStreamWriter(
                 new FileOutputStream(filepath), StandardCharsets.UTF_8)) {
