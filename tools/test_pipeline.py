@@ -171,5 +171,25 @@ class CjkFontSubsetTest(unittest.TestCase):
             self.assertNotIn(ord("語"), cmap)
 
 
+class AtlasFormatTest(unittest.TestCase):
+    def test_atlas_pages_ask_for_rgba8888(self):
+        import assets
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "achievements").mkdir()
+            atlas = root / "achievements" / "achievements.atlas"
+            atlas.write_text("\nachievements.png\nsize: 2048,2048\nformat: RGB888\n"
+                             "filter: Linear,Linear\nrepeat: none\nRUBY\n  rotate: false\n"
+                             "  xy: 2, 2\n  size: 228, 228\n")
+            same = root / "ok.atlas"
+            same.write_text("\nok.png\nsize: 64,64\nformat: RGBA8888\n")
+            self.assertEqual(assets.normalize_atlas_formats(root), [atlas])
+            text = atlas.read_text()
+            self.assertIn("\nformat: RGBA8888\n", text)
+            self.assertNotIn("RGB888\n", text.replace("RGBA8888", ""))
+            self.assertIn("  size: 228, 228\n", text)
+            self.assertEqual(same.read_text(), "\nok.png\nsize: 64,64\nformat: RGBA8888\n")
+
+
 if __name__ == "__main__":
     unittest.main()
