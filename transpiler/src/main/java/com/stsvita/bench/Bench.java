@@ -15,17 +15,28 @@ import com.megacrit.cardcrawl.helpers.CardLibrary;
 import com.megacrit.cardcrawl.helpers.ModHelper;
 import com.megacrit.cardcrawl.helpers.PotionHelper;
 import com.megacrit.cardcrawl.helpers.TipTracker;
+import com.megacrit.cardcrawl.map.MapEdge;
 import com.megacrit.cardcrawl.map.MapRoomNode;
 import com.megacrit.cardcrawl.monsters.AbstractMonster;
+import com.megacrit.cardcrawl.neow.NeowRoom;
 import com.megacrit.cardcrawl.potions.AbstractPotion;
 import com.megacrit.cardcrawl.relics.AbstractRelic;
+import com.megacrit.cardcrawl.rewards.RewardItem;
 import com.megacrit.cardcrawl.rooms.AbstractRoom;
+import com.megacrit.cardcrawl.rooms.EventRoom;
 import com.megacrit.cardcrawl.rooms.MonsterRoom;
+import com.megacrit.cardcrawl.rooms.MonsterRoomBoss;
+import com.megacrit.cardcrawl.rooms.MonsterRoomElite;
+import com.megacrit.cardcrawl.rooms.RestRoom;
+import com.megacrit.cardcrawl.rooms.ShopRoom;
+import com.megacrit.cardcrawl.saveAndContinue.SaveAndContinue;
+import com.megacrit.cardcrawl.screens.CardRewardScreen;
 import com.megacrit.cardcrawl.ui.panels.EnergyPanel;
 import com.megacrit.cardcrawl.vfx.AbstractGameEffect;
 import com.megacrit.cardcrawl.vfx.BorderLongFlashEffect;
 import com.megacrit.cardcrawl.vfx.CardTrailEffect;
 import com.megacrit.cardcrawl.vfx.CollectorCurseEffect;
+import com.megacrit.cardcrawl.vfx.FastCardObtainEffect;
 import com.megacrit.cardcrawl.vfx.cardManip.ShowCardAndAddToDiscardEffect;
 import com.megacrit.cardcrawl.vfx.cardManip.ShowCardAndAddToDrawPileEffect;
 import com.megacrit.cardcrawl.vfx.cardManip.ShowCardAndObtainEffect;
@@ -42,6 +53,7 @@ import com.megacrit.cardcrawl.vfx.combat.ViceCrushEffect;
 import com.megacrit.cardcrawl.vfx.combat.WeightyImpactEffect;
 import com.stsvita.backend.BenchGL20;
 import com.stsvita.backend.VitaApplication;
+import com.stsvita.backend.VitaFileHandle;
 import com.stsvita.backend.VitaGraphics;
 import com.stsvita.backend.VitaNatives;
 import java.io.BufferedReader;
@@ -126,6 +138,16 @@ public final class Bench implements VitaApplication.FrameHook {
     private int queued;
     private boolean capture;
     private boolean dt30;
+    private long scenStartUs;
+    private long liveUs;
+    private int over100;
+    private long wrUs;
+    private long wrCalls;
+    private long oggUs;
+    private long lastGcUs;
+    private int longLogged;
+    private long worstUs;
+    private String worstSplit;
 
     public static void install() {
         Bench b = new Bench();
@@ -139,6 +161,16 @@ public final class Bench implements VitaApplication.FrameHook {
             VitaGraphics.benchFixedDelta = 1f / 30f;
         }
         b.buildScenarios();
+        if (new File("bench_trans").exists()) {
+            List<Scenario> keep = new ArrayList<>();
+            for (Scenario sc : b.scenarios) {
+                if (sc instanceof Transition || sc.name.equals("music_stall")) {
+                    keep.add(sc);
+                }
+            }
+            b.scenarios.clear();
+            b.scenarios.addAll(keep);
+        }
         File only = new File("bench_only");
         if (only.exists()) {
             String name = "";
@@ -223,8 +255,14 @@ public final class Bench implements VitaApplication.FrameHook {
 
     private static void godMode() {
         AbstractPlayer p = AbstractDungeon.player;
+        if (p == null || CardCrawlGame.mode != CardCrawlGame.GameMode.GAMEPLAY) {
+            return;
+        }
         p.maxHealth = 9999;
         p.currentHealth = 9999;
+        if (AbstractDungeon.getMonsters() == null) {
+            return;
+        }
         for (AbstractMonster m : AbstractDungeon.getMonsters().monsters) {
             m.maxHealth = 999999;
             m.currentHealth = 999999;
@@ -298,6 +336,299 @@ public final class Bench implements VitaApplication.FrameHook {
             }
             return 0;
         }
+    }
+
+    private abstract class Transition extends Scenario {
+        private final int tail;
+        int liveAt;
+
+        Transition(String name, int tail) {
+            super(name, MAX_FRAMES - 1);
+            this.tail = tail;
+        }
+
+        @Override
+        void begin() {
+            liveAt = -1;
+            start();
+        }
+
+        abstract void start();
+
+        abstract boolean live(int f);
+
+        @Override
+        void frame(int f) {
+            if (liveAt < 0) {
+                if (live(f)) {
+                    liveAt = f;
+                    liveUs = VitaNatives.micros();
+                }
+            } else if (f - liveAt >= tail) {
+                finishScenario();
+            }
+        }
+    }
+
+    private static void leaveToMap() {
+        if (AbstractDungeon.screen != AbstractDungeon.CurrentScreen.NONE) {
+            AbstractDungeon.closeCurrentScreen();
+        }
+        AbstractDungeon.dungeonMapScreen.open(false);
+        AbstractDungeon.overlayMenu.proceedButton.hide();
+    }
+
+    private final class ToMap extends Transition {
+        private int step;
+        private int stepAt;
+
+        ToMap(String name) {
+            super(name, 60);
+        }
+
+        @Override
+        void start() {
+            stepAt = 0;
+            AbstractRoom room = AbstractDungeon.getCurrRoom();
+            if (room instanceof MonsterRoom && room.phase == AbstractRoom.RoomPhase.COMBAT) {
+                for (AbstractMonster m : room.monsters.monsters) {
+                    if (!m.isDeadOrEscaped()) {
+                        m.currentHealth = 1;
+                        m.healthBarUpdatedEvent();
+                    }
+                }
+                step = 1;
+            } else {
+                room.phase = AbstractRoom.RoomPhase.COMPLETE;
+                leaveToMap();
+                step = 5;
+            }
+        }
+
+        private void claimOthers() {
+            for (RewardItem r : new ArrayList<>(AbstractDungeon.combatRewardScreen.rewards)) {
+                if (r.type != RewardItem.RewardType.CARD && r.claimReward()) {
+                    r.isDone = true;
+                }
+            }
+        }
+
+        private void takeCard() {
+            CardRewardScreen s = AbstractDungeon.cardRewardScreen;
+            if (!s.rewardGroup.isEmpty()) {
+                AbstractCard c = s.rewardGroup.get(0);
+                AbstractDungeon.effectsQueue.add(new FastCardObtainEffect(c, c.current_x, c.current_y));
+            }
+            if (s.rItem != null) {
+                AbstractDungeon.combatRewardScreen.rewards.remove(s.rItem);
+                AbstractDungeon.combatRewardScreen.positionRewards();
+            }
+            AbstractDungeon.closeCurrentScreen();
+        }
+
+        @Override
+        boolean live(int f) {
+            switch (step) {
+                case 1:
+                    if (idle() && !AbstractDungeon.actionManager.turnHasEnded) {
+                        play("Cleave");
+                        step = 2;
+                        stepAt = f;
+                    }
+                    return false;
+                case 2:
+                    if (AbstractDungeon.screen == AbstractDungeon.CurrentScreen.COMBAT_REWARD) {
+                        claimOthers();
+                        step = 3;
+                        stepAt = f;
+                    } else if (f - stepAt > 240 && target() != null) {
+                        step = 1;
+                    }
+                    return false;
+                case 3:
+                    if (f - stepAt >= 30) {
+                        RewardItem card = null;
+                        for (RewardItem r : AbstractDungeon.combatRewardScreen.rewards) {
+                            if (r.type == RewardItem.RewardType.CARD) {
+                                card = r;
+                                break;
+                            }
+                        }
+                        if (card != null) {
+                            card.claimReward();
+                            step = 4;
+                        } else {
+                            leaveToMap();
+                            step = 5;
+                        }
+                        stepAt = f;
+                    }
+                    return false;
+                case 4:
+                    if (f - stepAt >= 45 && AbstractDungeon.screen == AbstractDungeon.CurrentScreen.CARD_REWARD) {
+                        takeCard();
+                        step = 6;
+                        stepAt = f;
+                    } else if (f - stepAt > 240) {
+                        step = 6;
+                        stepAt = f;
+                    }
+                    return false;
+                case 6:
+                    if (f - stepAt >= 60) {
+                        leaveToMap();
+                        step = 5;
+                    }
+                    return false;
+                default:
+                    return AbstractDungeon.screen == AbstractDungeon.CurrentScreen.MAP && !AbstractDungeon.isFadingOut;
+            }
+        }
+    }
+
+    private final class MapTo extends Transition {
+        private final String kind;
+        private MapRoomNode node;
+
+        MapTo(String name, String kind) {
+            super(name, 60);
+            this.kind = kind;
+        }
+
+        private AbstractRoom room() {
+            switch (kind) {
+                case "event": return new EventRoom();
+                case "shop": return new ShopRoom();
+                case "rest": return new RestRoom();
+                case "elite": return new MonsterRoomElite();
+                case "boss": return new MonsterRoomBoss();
+                default: return new MonsterRoom();
+            }
+        }
+
+        @Override
+        void start() {
+            MapRoomNode cur = AbstractDungeon.getCurrMapNode();
+            MapEdge edge = null;
+            node = null;
+            if (cur != null) {
+                for (MapEdge e : cur.getEdges()) {
+                    if (e.dstY < AbstractDungeon.map.size()) {
+                        node = AbstractDungeon.map.get(e.dstY).get(e.dstX);
+                        edge = e;
+                        break;
+                    }
+                }
+            }
+            if (node == null) {
+                node = new MapRoomNode(cur != null ? cur.x : 0, cur != null ? cur.y + 1 : 0);
+            }
+            node.setRoom(room());
+            if (kind.equals("event")) {
+                for (int i = 0; i < 16 && AbstractDungeon.eventRng.copy().random() < 0.3f; i++) {
+                    AbstractDungeon.eventRng.random();
+                }
+            }
+            if (edge != null) {
+                edge.markAsTaken();
+            }
+            AbstractDungeon.nextRoom = node;
+            AbstractDungeon.pathX.add(node.x);
+            AbstractDungeon.pathY.add(node.y);
+            CardCrawlGame.sound.play("MAP_SELECT_1");
+            AbstractDungeon.nextRoomTransitionStart();
+            CardCrawlGame.music.fadeOutTempBGM();
+        }
+
+        @Override
+        boolean live(int f) {
+            AbstractRoom r = AbstractDungeon.getCurrRoom();
+            if (AbstractDungeon.getCurrMapNode() != node || r == null || AbstractDungeon.isFadingIn
+                    || AbstractDungeon.isFadingOut) {
+                return false;
+            }
+            if (r instanceof MonsterRoom) {
+                return r.phase == AbstractRoom.RoomPhase.COMBAT && idle()
+                        && !AbstractDungeon.actionManager.turnHasEnded;
+            }
+            return true;
+        }
+    }
+
+    private final class ToMenu extends Transition {
+        ToMenu(String name) {
+            super(name, 120);
+        }
+
+        @Override
+        void start() {
+            CardCrawlGame.music.fadeAll();
+            AbstractDungeon.getCurrRoom().clearEvent();
+            if (AbstractDungeon.screen != AbstractDungeon.CurrentScreen.NONE) {
+                AbstractDungeon.closeCurrentScreen();
+            }
+            CardCrawlGame.startOver();
+            SaveAndContinue.deleteSave(AbstractDungeon.player);
+        }
+
+        @Override
+        boolean live(int f) {
+            return CardCrawlGame.mode == CardCrawlGame.GameMode.CHAR_SELECT && CardCrawlGame.mainMenuScreen != null;
+        }
+    }
+
+    private final class NewRun extends Transition {
+        private final AbstractPlayer.PlayerClass cls;
+
+        NewRun(String name, AbstractPlayer.PlayerClass cls) {
+            super(name, 60);
+            this.cls = cls;
+        }
+
+        @Override
+        void start() {
+            startRun(cls);
+        }
+
+        @Override
+        boolean live(int f) {
+            return CardCrawlGame.mode == CardCrawlGame.GameMode.GAMEPLAY && AbstractDungeon.player != null
+                    && AbstractDungeon.currMapNode != null && AbstractDungeon.getCurrRoom() instanceof NeowRoom && !AbstractDungeon.isFadingIn
+                    && !AbstractDungeon.isFadingOut;
+        }
+    }
+
+    private void buildTransitions() {
+        scenarios.add(new Scenario("music_stall", 400) {
+            @Override
+            int stallUs(int f) {
+                return f == 60 ? 1_000_000 : f == 240 ? 250_000 : 0;
+            }
+
+            @Override
+            void frame(int f) {
+            }
+        });
+        scenarios.add(new ToMap("win_to_map"));
+        scenarios.add(new MapTo("map_to_event", "event"));
+        scenarios.add(new ToMap("event_to_map"));
+        scenarios.add(new MapTo("map_to_shop", "shop"));
+        scenarios.add(new ToMap("shop_to_map"));
+        scenarios.add(new MapTo("map_to_rest", "rest"));
+        scenarios.add(new ToMap("rest_to_map"));
+        scenarios.add(new MapTo("map_to_fight", "fight"));
+        scenarios.add(new ToMap("fight_to_map"));
+        scenarios.add(new MapTo("map_to_elite", "elite"));
+        scenarios.add(new ToMap("elite_to_map"));
+        scenarios.add(new MapTo("map_to_boss", "boss"));
+        scenarios.add(new ToMenu("to_menu"));
+        scenarios.add(new NewRun("new_run_silent", AbstractPlayer.PlayerClass.THE_SILENT));
+        scenarios.add(new ToMenu("to_menu"));
+        scenarios.add(new NewRun("new_run_defect", AbstractPlayer.PlayerClass.DEFECT));
+        scenarios.add(new ToMenu("to_menu"));
+        scenarios.add(new NewRun("new_run_watcher", AbstractPlayer.PlayerClass.WATCHER));
+        scenarios.add(new ToMenu("to_menu"));
+        scenarios.add(new NewRun("new_run_ironclad", AbstractPlayer.PlayerClass.IRONCLAD));
     }
 
     private void buildScenarios() {
@@ -405,6 +736,7 @@ public final class Bench implements VitaApplication.FrameHook {
             }
         });
         scenarios.add(new Obtain("obtain_stall", 16, 50_000));
+        buildTransitions();
     }
 
     @Override
@@ -414,7 +746,7 @@ public final class Bench implements VitaApplication.FrameHook {
             case BOOT:
                 if (CardCrawlGame.mode == CardCrawlGame.GameMode.CHAR_SELECT
                         && CardCrawlGame.mainMenuScreen != null && stageFrames > 120) {
-                    startRun();
+                    startRun(AbstractPlayer.PlayerClass.IRONCLAD);
                     next(Stage.RUN);
                 }
                 break;
@@ -464,7 +796,10 @@ public final class Bench implements VitaApplication.FrameHook {
                 }
                 break;
             case SETTLE:
-                if ((idle() && AbstractDungeon.effectList.isEmpty() && stageFrames > 30)
+                boolean quick = index + 1 < scenarios.size() && (scenarios.get(index + 1) instanceof Transition
+                        || scenarios.get(index) instanceof Transition);
+                if ((quick && stageFrames > 10)
+                        || (idle() && AbstractDungeon.effectList.isEmpty() && stageFrames > 30)
                         || stageFrames > SETTLE_LIMIT) {
                     godMode();
                     nextScenario();
@@ -500,8 +835,36 @@ public final class Bench implements VitaApplication.FrameHook {
 
     @Override
     public void afterFrame(long fUs, long gUs, long sUs, long up, long stb, long io) {
+        long wr = VitaFileHandle.drainWriteStats();
+        long ogg = VitaNatives.benchAudioStat(0);
+        long gcNow = VitaNatives.benchGcStat(2);
+        long gcFrame = gcNow - lastGcUs;
+        lastGcUs = gcNow;
         if (stage != Stage.SCENARIO) {
             return;
+        }
+        wrUs += (wr / 1000) * 1000;
+        wrCalls += wr % 1000;
+        oggUs += ogg;
+        boolean isLong = fUs > 100_000;
+        if (isLong) {
+            over100++;
+        }
+        if ((isLong && longLogged < 40) || fUs > worstUs) {
+            long rest = fUs - (io / 1000) * 1000 - (wr / 1000) * 1000 - ogg - (up / 1000) * 1000
+                    - (stb / 1000) * 1000 - gcFrame;
+            String split = "f=" + frame + " ms=" + fmt(fUs / 1000.0) + " io=" + io / 1000 + "/" + io % 1000
+                    + " wr=" + wr / 1000 + "/" + wr % 1000 + " ogg=" + fmt(ogg / 1000.0)
+                    + " up=" + up / 1000 + "/" + up % 1000 + " stb=" + stb / 1000 + "/" + stb % 1000
+                    + " gc=" + fmt(gcFrame / 1000.0) + " rest=" + fmt(Math.max(0, rest) / 1000.0);
+            if (fUs > worstUs) {
+                worstUs = fUs;
+                worstSplit = split;
+            }
+            if (isLong && longLogged < 40) {
+                longLogged++;
+                VitaNatives.log("[bench-long] scen=" + scenarios.get(index).name + " " + split);
+            }
         }
         if (n < MAX_FRAMES) {
             frameUs[n] = (int) fUs;
@@ -569,8 +932,8 @@ public final class Bench implements VitaApplication.FrameHook {
         stageFrames = 0;
     }
 
-    private void startRun() {
-        VitaNatives.log("[bench] start run");
+    private void startRun(AbstractPlayer.PlayerClass cls) {
+        VitaNatives.log("[bench] start run " + cls);
         MathUtils.random.setSeed(SEED);
         TipTracker.disableAllFtues();
         Settings.seed = SEED;
@@ -582,7 +945,7 @@ public final class Bench implements VitaApplication.FrameHook {
         AbstractDungeon.generateSeeds();
         AbstractDungeon.isAscensionMode = false;
         AbstractDungeon.ascensionLevel = 0;
-        CardCrawlGame.chosenCharacter = AbstractPlayer.PlayerClass.IRONCLAD;
+        CardCrawlGame.chosenCharacter = cls;
         CardCrawlGame.mainMenuScreen.isFadingOut = true;
         CardCrawlGame.mainMenuScreen.fadeOutMusic();
     }
@@ -619,6 +982,14 @@ public final class Bench implements VitaApplication.FrameHook {
         fxMax = 0;
         scenDrawUs = 0;
         slowLogged = 0;
+        longLogged = 0;
+        worstUs = 0;
+        worstSplit = null;
+        over100 = 0;
+        wrUs = wrCalls = oggUs = 0;
+        liveUs = 0;
+        VitaNatives.benchAudioStat(6);
+        scenStartUs = VitaNatives.micros();
         flights.clear();
         System.arraycopy(BenchGL20.counts, 0, glStart, 0, BenchGL20.COUNT);
         gcStart = VitaNatives.benchGcStat(0);
@@ -737,8 +1108,27 @@ public final class Bench implements VitaApplication.FrameHook {
                 .append(" flights=").append(flown)
                 .append(" short=").append(shortFlights)
                 .append(" worst_px=").append((int) worst)
-                .append(" min_progress=").append(flown > 0 ? (int) Math.round(minProgress * 100) : 100);
+                .append(" min_progress=").append(flown > 0 ? (int) Math.round(minProgress * 100) : 100)
+                .append(" over100=").append(over100)
+                .append(" wr_ms=").append(wrUs / 1000)
+                .append(" wr_n=").append(wrCalls)
+                .append(" ogg_ms=").append(oggUs / 1000)
+                .append(" gap_ms=").append(VitaNatives.benchAudioStat(1) / 1000)
+                .append(" gap_buf_ms=").append(VitaNatives.benchAudioStat(2) / 1000)
+                .append(" starves=").append(VitaNatives.benchAudioStat(3))
+                .append(" stops=").append(VitaNatives.benchAudioStat(4));
+        if (s instanceof Transition) {
+            AbstractRoom r = AbstractDungeon.player != null && AbstractDungeon.currMapNode != null
+                    ? AbstractDungeon.getCurrRoom() : null;
+            b.append(" live=").append(((Transition) s).liveAt >= 0 ? 1 : 0)
+                    .append(" total_ms=").append(liveUs > 0 ? (liveUs - scenStartUs) / 1000 : -1)
+                    .append(" room=").append(r != null ? r.getClass().getSimpleName() : "none")
+                    .append(" char=").append(AbstractDungeon.player != null ? AbstractDungeon.player.chosenClass : null);
+        }
         VitaNatives.log(b.toString());
+        if (s instanceof Transition && worstSplit != null) {
+            VitaNatives.log("[bench-worst] scen=" + s.name + " " + worstSplit);
+        }
     }
 
     private void finish() {

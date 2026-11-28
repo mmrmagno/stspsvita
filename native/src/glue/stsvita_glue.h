@@ -18,6 +18,7 @@ int64_t stsv_wall_us(void);
 
 /* Bench builds only (STSV_BENCH). */
 int64_t stsv_bench_gc_stat(int32_t which);
+int64_t stsv_bench_audio_stat(int32_t which);
 void stsv_bench_capture(int32_t id);
 
 /* Enable the bounded post-boot texture spill (gl_common_glue.c). */

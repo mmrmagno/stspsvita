@@ -18,6 +18,21 @@ static int g_ready;
 
 static void stsv_start_worker(void);
 
+#ifdef STSV_BENCH
+extern int64_t stsv_wall_us(void);
+static int64_t g_bench_ogg_us;
+static int64_t g_bench_gap_us;
+static int64_t g_bench_gap_buf_us;
+static int64_t g_bench_starves;
+static int64_t g_bench_stops;
+static int64_t g_bench_pumps;
+#define STSV_BENCH_T0 int64_t bench_t0 = stsv_wall_us()
+#define STSV_BENCH_OGG g_bench_ogg_us += stsv_wall_us() - bench_t0
+#else
+#define STSV_BENCH_T0
+#define STSV_BENCH_OGG
+#endif
+
 #define STSV_SOURCE_POOL 30
 static ALuint g_sources[STSV_SOURCE_POOL];
 
@@ -340,7 +355,9 @@ static int stsv_sound_load_sync(const void *data, int len) {
     size_t size = 0;
     ALenum format = 0;
     ALsizei rate = 0;
+    STSV_BENCH_T0;
     char *pcm = stsv_decode_ogg((const char *) data, len, &size, &format, &rate);
+    STSV_BENCH_OGG;
     if (pcm == NULL) {
         return 0;
     }
@@ -522,7 +539,65 @@ typedef struct {
     ALsizei rate;
     int looping;
     int playing;            /* app intent, so we can recover from underruns */
+#ifdef STSV_BENCH
+    ALint sizes[STSV_MUSIC_BUFFERS];
+    int64_t last_pump_us;
+    int64_t buffered_us;
+#endif
 } stsv_music;
+
+#ifdef STSV_BENCH
+static void stsv_bench_note_size(stsv_music *m, ALuint buf, ALint size) {
+    for (int i = 0; i < STSV_MUSIC_BUFFERS; i++) {
+        if (m->buffers[i] == buf) m->sizes[i] = size;
+    }
+}
+
+static void stsv_bench_pump_start(stsv_music *m, int64_t now) {
+    if (!m->playing) {
+        m->last_pump_us = 0;
+        return;
+    }
+    if (m->last_pump_us != 0) {
+        int64_t gap = now - m->last_pump_us;
+        if (gap > g_bench_gap_us) {
+            g_bench_gap_us = gap;
+            g_bench_gap_buf_us = m->buffered_us;
+        }
+        if (gap > m->buffered_us) g_bench_starves++;
+    }
+    g_bench_pumps++;
+}
+
+static void stsv_bench_pump_end(stsv_music *m, int64_t now) {
+    ALint queued = 0, offset = 0, state = 0;
+    alGetSourcei(m->source, AL_BUFFERS_QUEUED, &queued);
+    alGetSourcei(m->source, AL_BYTE_OFFSET, &offset);
+    alGetSourcei(m->source, AL_SOURCE_STATE, &state);
+    int64_t bytes = 0;
+    for (int i = 0; i < STSV_MUSIC_BUFFERS; i++) bytes += m->sizes[i];
+    if (state == AL_PLAYING) bytes -= offset;
+    if (queued == 0 || bytes < 0) bytes = 0;
+    int64_t per_s = (int64_t) m->rate * (m->format == AL_FORMAT_STEREO16 ? 4 : 2);
+    m->buffered_us = per_s > 0 ? bytes * 1000000 / per_s : 0;
+    m->last_pump_us = m->playing ? now : 0;
+}
+
+int64_t stsv_bench_audio_stat(int32_t which) {
+    int64_t v = 0;
+    switch (which) {
+        case 0: v = g_bench_ogg_us; g_bench_ogg_us = 0; break;
+        case 1: v = g_bench_gap_us; break;
+        case 2: v = g_bench_gap_buf_us; break;
+        case 3: v = g_bench_starves; break;
+        case 4: v = g_bench_stops; break;
+        case 5: v = g_bench_pumps; break;
+        case 6: g_bench_gap_us = g_bench_gap_buf_us = 0; g_bench_starves = g_bench_stops = g_bench_pumps = 0; break;
+        default: break;
+    }
+    return v;
+}
+#endif
 
 static long stsv_music_fill(stsv_music *m, char *buf) {
     long total = 0;
@@ -556,6 +631,9 @@ static int64_t stsv_music_finish_open(stsv_music *m) {
         if (got <= 0) break;
         alBufferData(m->buffers[i], m->format, chunk, (ALsizei) got, m->rate);
         alSourceQueueBuffers(m->source, 1, &m->buffers[i]);
+#ifdef STSV_BENCH
+        m->sizes[i] = (ALint) got;
+#endif
     }
     return (int64_t) (intptr_t) m;
 }
@@ -585,24 +663,34 @@ int64_t stsv_music_open_path(const void *path_utf8, int len) {
 
     stsv_music *m = (stsv_music *) calloc(1, sizeof(stsv_music));
     if (m == NULL) { free(path); return 0; }
+    STSV_BENCH_T0;
     int opened = ov_fopen(path, &m->vf);
     free(path);
     if (opened != 0) {
         free(m);
         return 0;
     }
-    return stsv_music_finish_open(m);
+    int64_t h = stsv_music_finish_open(m);
+    STSV_BENCH_OGG;
+    return h;
 }
 
 void stsv_music_update(int64_t handle) {
     if (!g_ready || handle == 0) return;
     stsv_music *m = (stsv_music *) (intptr_t) handle;
+    STSV_BENCH_T0;
+#ifdef STSV_BENCH
+    stsv_bench_pump_start(m, bench_t0);
+#endif
     ALint processed = 0;
     alGetSourcei(m->source, AL_BUFFERS_PROCESSED, &processed);
     char chunk[STSV_MUSIC_CHUNK];
     while (processed-- > 0) {
         ALuint buf = 0;
         alSourceUnqueueBuffers(m->source, 1, &buf);
+#ifdef STSV_BENCH
+        stsv_bench_note_size(m, buf, 0);
+#endif
         long got = stsv_music_fill(m, chunk);
         if (got <= 0 && m->looping) {
             ov_pcm_seek(&m->vf, 0);
@@ -611,6 +699,9 @@ void stsv_music_update(int64_t handle) {
         if (got > 0) {
             alBufferData(buf, m->format, chunk, (ALsizei) got, m->rate);
             alSourceQueueBuffers(m->source, 1, &buf);
+#ifdef STSV_BENCH
+            stsv_bench_note_size(m, buf, (ALint) got);
+#endif
         }
     }
     /* recover if the source starved but the app still wants it playing */
@@ -619,11 +710,18 @@ void stsv_music_update(int64_t handle) {
         alGetSourcei(m->source, AL_SOURCE_STATE, &state);
         alGetSourcei(m->source, AL_BUFFERS_QUEUED, &queued);
         if (state != AL_PLAYING && queued > 0) {
+#ifdef STSV_BENCH
+            g_bench_stops++;
+#endif
             alSourcePlay(m->source);
         } else if (queued == 0) {
             m->playing = 0; /* stream finished, non-looping */
         }
     }
+#ifdef STSV_BENCH
+    stsv_bench_pump_end(m, stsv_wall_us());
+#endif
+    STSV_BENCH_OGG;
 }
 
 void stsv_music_play(int64_t handle) {
