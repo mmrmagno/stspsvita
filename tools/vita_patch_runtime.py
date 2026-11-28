@@ -138,6 +138,10 @@ def patch_file(path: Path) -> bool:
         text = text.replace("teavm_char16ToMb(name, nameSize)",
                             "stsv_file_mbpath(name, nameSize)")
         changed = True
+    if "teavm_char16ToMb(newName, newNameSize)" in text:
+        text = text.replace("teavm_char16ToMb(newName, newNameSize)",
+                            "stsv_file_mbpath(newName, newNameSize)")
+        changed = True
     if changed:
         path.write_text(text)
     return changed
