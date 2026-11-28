@@ -256,7 +256,10 @@ public class ClasslibShims implements ClassHolderTransformer {
         }
         ProgramEmitter pe = wrapBody(cls, transition, "stsvBody$nextRoomTransition", context);
         pe.var(0, ValueType.object(cls.getName())).invokeSpecial("stsvBody$nextRoomTransition");
-        pe.invoke("com.stsvita.compat.RoomGc", "collect", ValueType.VOID);
+        ValueEmitter room = pe.invoke(DUNGEON, "getCurrRoom",
+                ValueType.object("com.megacrit.cardcrawl.rooms.AbstractRoom"));
+        pe.invoke("com.stsvita.compat.RoomGc", "collect", ValueType.VOID,
+                room.instanceOf(ValueType.object("com.megacrit.cardcrawl.rooms.MonsterRoom")));
         pe.exit();
     }
 
